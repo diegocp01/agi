@@ -1,0 +1,60 @@
+:root {
+  --bg: #0f1117;
+  --panel: #161a23;
+  --text: #e6e6e6;
+  --muted: #9aa0aa;
+  --accent: #7aa2f7;
+  --green: #9ece6a;
+  --magenta: #bb9af7;
+  --red: #f7768e;
+}
+
+* { box-sizing: border-box; }
+html, body { height: 100%; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Ubuntu, Cantarell, Noto Sans, Helvetica, Arial, "Apple Color Emoji", "Segoe UI Emoji";
+}
+
+header {
+  padding: 24px;
+  background: linear-gradient(135deg, #1b2130, #0f1117);
+  border-bottom: 1px solid #202538;
+}
+header h1 { margin: 0; font-size: 24px; letter-spacing: 0.5px; }
+header p { margin: 4px 0 0; color: var(--muted); }
+
+main { max-width: 980px; margin: 0 auto; padding: 20px; }
+
+#starter, #session { background: var(--panel); border: 1px solid #22283a; border-radius: 12px; padding: 16px; }
+.hidden { display: none; }
+
+form .row { display: flex; gap: 12px; align-items: center; margin-bottom: 10px; }
+form label { min-width: 100px; color: var(--muted); }
+form input { flex: 1; padding: 8px 10px; border-radius: 8px; border: 1px solid #2a3045; background: #0f1320; color: var(--text); }
+form button { margin-top: 6px; background: var(--accent); color: #0b0e14; border: none; border-radius: 8px; padding: 8px 12px; cursor: pointer; }
+form button:hover { filter: brightness(1.1); }
+
+.status { display: flex; align-items: center; gap: 12px; margin-bottom: 10px; }
+.status #session-id { color: var(--muted); }
+.status #timer { color: var(--green); font-variant-numeric: tabular-nums; }
+.status button { margin-left: auto; background: var(--red); color: #0b0e14; border: none; border-radius: 8px; padding: 6px 10px; cursor: pointer; }
+
+#stream { height: 50vh; overflow: auto; background: #0e1220; border: 1px solid #22283a; border-radius: 8px; padding: 10px; display: flex; flex-direction: column; gap: 10px; }
+
+.interaction { padding: 10px; border: 1px solid #2b3046; border-radius: 10px; background: #0f1528; }
+.interaction .meta { color: var(--muted); font-size: 12px; margin-bottom: 6px; }
+.interaction .thoughts { color: var(--magenta); }
+.interaction .message { color: var(--green); margin-top: 4px; }
+
+.status-line { color: var(--accent); font-size: 12px; }
+.error-line { color: var(--red); font-size: 12px; }
+
+.input { margin-top: 12px; display: flex; gap: 8px; }
+.input input { flex: 1; padding: 8px 10px; border-radius: 8px; border: 1px solid #2a3045; background: #0f1320; color: var(--text); }
+.input button { background: var(--accent); color: #0b0e14; border: none; border-radius: 8px; padding: 8px 12px; cursor: pointer; }
+
+footer { max-width: 980px; margin: 14px auto; color: var(--muted); font-size: 12px; padding: 0 20px; }
+

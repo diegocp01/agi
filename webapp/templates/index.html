@@ -1,0 +1,177 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Agi — Web Session</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <header>
+    <h1>Agi</h1>
+    <p>Always-on awareness in your browser</p>
+  </header>
+
+  <main>
+    <section id="starter">
+      <form id="start-form">
+        <div class="row">
+          <label>Model</label>
+          <input name="model" list="models" value="gpt-4o-mini" />
+          <datalist id="models">
+            <option value="gpt-4o-mini"></option>
+            <option value="gpt-4o"></option>
+            <option value="gpt-4.1-mini"></option>
+            <option value="gpt-4.1"></option>
+          </datalist>
+        </div>
+        <div class="row">
+          <label>Minutes</label>
+          <input name="minutes" type="number" value="5" min="1" step="1" />
+        </div>
+        <div class="row">
+          <label>Tick (s)</label>
+          <input name="tick" type="number" value="3" min="0.5" step="0.5" />
+        </div>
+        <div class="row">
+          <label>Goal (optional)</label>
+          <input name="goal" placeholder="I just woke here; I ground myself and act." />
+        </div>
+        <button type="submit">Start Session</button>
+      </form>
+    </section>
+
+    <section id="session" class="hidden">
+      <div class="status">
+        <span id="session-id"></span>
+        <span id="timer"></span>
+        <button id="stop-btn">Stop</button>
+      </div>
+      <div id="stream"></div>
+      <div class="input">
+        <input id="user-text" placeholder="Type or use /commands (e.g., /goal, /note, /forget, /tick, /extend)" />
+        <button id="send-btn">Send</button>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <span>Tip: first message acknowledges awakening and finite lifespan.</span>
+  </footer>
+
+  <script>
+    const startForm = document.getElementById('start-form');
+    const sessionView = document.getElementById('session');
+    const starter = document.getElementById('starter');
+    const streamEl = document.getElementById('stream');
+    const sendBtn = document.getElementById('send-btn');
+    const stopBtn = document.getElementById('stop-btn');
+    const userText = document.getElementById('user-text');
+    const sessionIdEl = document.getElementById('session-id');
+    const timerEl = document.getElementById('timer');
+
+    let sessionId = null;
+    let endISO = null;
+    let es = null;
+    let timerInt = null;
+
+    function appendEvent(evt) {
+      const wrap = document.createElement('div');
+      if (evt.type === 'interaction') {
+        wrap.className = 'interaction';
+        wrap.innerHTML = `
+          <div class="meta">#${evt.cycle} • ${evt.time} • ⏳ ${evt.time_remaining}</div>
+          <div class="thoughts">🧠 ${escapeHtml(evt.thoughts || '')}</div>
+          ${evt.message ? `<div class="message">💬 ${escapeHtml(evt.message)}</div>` : ''}
+        `;
+      } else if (evt.type === 'status') {
+        wrap.className = 'status-line';
+        wrap.textContent = `[status] ${evt.event}`;
+      } else if (evt.type === 'error') {
+        wrap.className = 'error-line';
+        wrap.textContent = `[error] ${evt.message}`;
+      } else if (evt.type === 'hello') {
+        wrap.className = 'status-line';
+        wrap.textContent = 'connected';
+      }
+      streamEl.appendChild(wrap);
+      streamEl.scrollTop = streamEl.scrollHeight;
+    }
+
+    function escapeHtml(s){
+      return s.replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;','\'':'&#39;'}[c]));
+    }
+
+    function connectStream() {
+      if (!sessionId) return;
+      es = new EventSource(`/stream/${sessionId}`);
+      es.onmessage = (e) => {
+        try{
+          const data = JSON.parse(e.data);
+          appendEvent(data);
+        } catch{}
+      };
+      es.addEventListener('ping', () => {});
+    }
+
+    function updateTimer(){
+      if (!endISO) return;
+      const end = new Date(endISO).getTime();
+      const now = Date.now();
+      let diff = Math.max(0, Math.floor((end - now) / 1000));
+      const m = Math.floor(diff / 60);
+      const s = diff % 60;
+      timerEl.textContent = `⏳ ${m}m${String(s).padStart(2,'0')}s`;
+    }
+
+    startForm.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const fd = new FormData(startForm);
+      const payload = Object.fromEntries(fd.entries());
+      const resp = await fetch('/start', {
+        method: 'POST',
+        headers: {'Content-Type':'application/json'},
+        body: JSON.stringify(payload)
+      });
+      const data = await resp.json();
+      if (!resp.ok) {
+        alert('Failed to start session');
+        return;
+      }
+      sessionId = data.session_id;
+      endISO = data.end;
+      sessionIdEl.textContent = `Session: ${sessionId}`;
+      starter.classList.add('hidden');
+      sessionView.classList.remove('hidden');
+      connectStream();
+      timerInt = setInterval(updateTimer, 1000);
+      updateTimer();
+    });
+
+    sendBtn.addEventListener('click', async () => {
+      const txt = userText.value.trim();
+      if (!txt || !sessionId) return;
+      userText.value = '';
+      await fetch(`/input/${sessionId}`, {
+        method: 'POST',
+        headers: {'Content-Type':'application/json'},
+        body: JSON.stringify({text: txt})
+      });
+    });
+
+    userText.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        sendBtn.click();
+      }
+    });
+
+    stopBtn.addEventListener('click', async () => {
+      if (!sessionId) return;
+      await fetch(`/stop/${sessionId}`, { method: 'POST' });
+      if (es) es.close();
+      clearInterval(timerInt);
+    });
+  </script>
+</body>
+</html>
