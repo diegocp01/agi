@@ -87,6 +87,10 @@
       } else if (evt.type === 'status') {
         wrap.className = 'status-line';
         wrap.textContent = `[status] ${evt.event}`;
+        if (evt.event === 'extend' && evt.end) {
+          endISO = evt.end;
+          updateTimer();
+        }
       } else if (evt.type === 'error') {
         wrap.className = 'error-line';
         wrap.textContent = `[error] ${evt.message}`;
@@ -135,7 +139,7 @@
       });
       const data = await resp.json();
       if (!resp.ok) {
-        alert('Failed to start session');
+        alert(data.error || 'Failed to start session');
         return;
       }
       sessionId = data.session_id;

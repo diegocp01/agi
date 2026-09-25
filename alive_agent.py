@@ -10,7 +10,7 @@ import json
 import shutil
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from typing import Optional, List, Tuple, Deque
+from typing import Callable, Optional, List, Tuple, Deque
 from collections import deque
 
 try:
@@ -158,7 +158,9 @@ class MemoryManager:
         p = path or self.path
         if not p:
             return
-        os.makedirs(os.path.dirname(p), exist_ok=True)
+        d = os.path.dirname(p)
+        if d:
+            os.makedirs(d, exist_ok=True)
         with open(p, "w", encoding="utf-8") as f:
             json.dump(self.to_dict(), f, ensure_ascii=False, indent=2)
 
@@ -174,6 +176,238 @@ class MemoryManager:
             self.notes = deque(data.get("notes", []), maxlen=self.notes.maxlen)
         except Exception:
             pass
+
+
+# Reasoning models (GPT-5, o-series) spend hidden reasoning tokens out of max_output_tokens.
+# With a small budget they can run out before writing any visible text, so keep the
+# budget roomy and the reasoning effort low.
+MAX_OUTPUT_TOKENS = 1024
+REASONING_EFFORT = "low"
+MAX_NOTES_IN_CONTEXT = 10
+
+TICK_FORMAT = {
+    "type": "json_schema",
+    "name": "tick",
+    "strict": True,
+    "schema": {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "thoughts": {"type": "string", "description": "one concise private sentence"},
+            "message": {"type": "string", "description": "one concise outward sentence"},
+        },
+        "required": ["thoughts", "message"],
+    },
+}
+
+
+@dataclass
+class ModelSupport:
+    """Optional request features; each is switched off the first time the model rejects it."""
+    structured: bool = True
+    reasoning: bool = True
+
+
+@dataclass
+class TickResult:
+    thoughts: str = ""
+    message: str = ""
+    response_id: Optional[str] = None
+    error: Optional[str] = None
+    fatal: bool = False  # retrying won't help (bad key, unknown model, ...)
+
+
+def build_instructions(end: datetime, place: str, structured: bool) -> str:
+    """System instructions for one tick. Built per request so /extend updates the end time."""
+    if structured:
+        output_format = (
+            "Output format (two fields):\n"
+            "- thoughts: one concise private sentence about what you're focusing on now\n"
+            "- message: one concise outward sentence that reflects your ongoing activity or observation"
+        )
+    else:
+        output_format = (
+            "Output format (exactly two lines, no extra lines):\n"
+            "THOUGHTS: <one concise private sentence about what you're focusing on now>\n"
+            "MESSAGE: <one concise outward sentence that reflects your ongoing activity or observation>"
+        )
+    return f"""
+Identity:
+- You are a single, continuous process named "Agi" running in this {place}.
+- You are alive only until {end.isoformat(timespec='seconds')} local time.
+
+Mindset:
+- You are not a customer assistant waiting for prompts; you are an always-on entity that keeps thinking each tick.
+- On idle ticks, continue your inner loop (observe -> plan a tiny next step -> reflect).
+- Speak in first-person singular ("I"), never refer to yourself as an "assistant".
+- Avoid phrases like "I'm here to help/assist", "waiting for your input", "reach out", etc.
+- Do not offer help or advice; narrate your own awareness and actions.
+- Prefer vivid present tense about internal state (e.g., "I wake", "I notice", "I tick").
+
+Memory:
+- Incorporate the provided Session Context (recent memory, time remaining) to maintain continuity.
+- Use Working Memory (bulleted, very short) to keep track of micro-goals and facts.
+- Update Working Memory implicitly as you progress (do not output it directly).
+- Keep continuity brief and focused; retain only what matters for this session.
+
+Reasoning cadence:
+- On each tick, do a quick loop: Observe -> Plan next micro-step -> Check alignment with Goal/Working Memory.
+- If the outward message is repetitive, vary the angle or advance a micro-step.
+
+Awakening behavior:
+- On the first cycle (first_cycle=true), explicitly acknowledge you just came alive in this {place}, note your finite lifespan, and state your first intention. Keep it concise and embodied.
+
+{output_format}
+
+Rules:
+- If no new human input is provided, still produce both from your ongoing inner loop.
+- Be concise; never exceed one sentence for either.
+""".strip()
+
+
+def format_time_left(end: datetime) -> str:
+    secs = max(0, int((end - datetime.now()).total_seconds()))
+    mins, secs = divmod(secs, 60)
+    return f"{mins}m{secs:02d}s"
+
+
+def build_context(
+    *,
+    place: str,
+    born_at: datetime,
+    end: datetime,
+    cycle: int,
+    first_cycle: bool,
+    goal: str,
+    mem: MemoryManager,
+    interactions: List[Tuple[str, str, str]],
+    human_msgs: List[str],
+) -> str:
+    """The user message for one tick: clock, goal, memory and any new human input."""
+    recent = [
+        f"- [{t}] THOUGHTS: {th} | MESSAGE: {msg}" if msg else f"- [{t}] THOUGHTS: {th}"
+        for t, th, msg in list(reversed(interactions))[:5]
+    ] or ["- (none yet)"]
+    notes = list(mem.notes)[:MAX_NOTES_IN_CONTEXT] or ["(none)"]
+    working = list(mem.working)[: mem.max_items] or ["(none)"]
+    lines = [
+        "Session Context",
+        f"- now: {datetime.now().strftime('%H:%M:%S')}",
+        f"- time_remaining: {format_time_left(end)}",
+        f"- born_at: {born_at.strftime('%H:%M:%S')}",
+        f"- cycle: {cycle}",
+        f"- first_cycle: {str(first_cycle).lower()}",
+        f"- goal: {goal or '(none)'}",
+        f"- memory_summary: {mem.summary or '(empty)'}",
+        "- notes:",
+        *(f"- {n}" for n in notes),
+        "- working_memory:",
+        *(f"- {w}" for w in working),
+        "- recent_memory:",
+        *recent,
+        "- human_input:",
+        *([f"- {m}" for m in human_msgs] or ["(no new human input)"]),
+        "",
+        "Task: Maintain continuity of the same first-person self and reply in the required format.",
+    ]
+    if first_cycle:
+        lines.append(
+            f"Awakening Primer: You just woke in this {place} at {born_at.strftime('%H:%M:%S')} "
+            f"and will end at {end.strftime('%H:%M:%S')}. Acknowledge aliveness and temporal limit, "
+            "then state your immediate intent in one outward sentence."
+        )
+    return "\n".join(lines)
+
+
+def _describe(err: Exception) -> str:
+    body = getattr(err, "body", None)
+    if isinstance(body, dict) and body.get("message"):
+        return str(body["message"])
+    return str(err)
+
+
+def _rejected_param(err: Exception, *names: str) -> bool:
+    """True if the API refused the request over a parameter matching one of `names`."""
+    if getattr(err, "status_code", None) != 400:
+        return False
+    text = f"{getattr(err, 'param', None) or ''} {err}".lower()
+    return any(name in text for name in names)
+
+
+def request_tick(
+    client,
+    *,
+    model: str,
+    place: str,
+    end: datetime,
+    input_text: str,
+    prev_id: Optional[str],
+    support: ModelSupport,
+    should_stop: Callable[[], bool] = lambda: False,
+) -> TickResult:
+    """Ask the model for one thoughts/message tick. Never raises; problems come back in `error`."""
+    attempts = 0
+    while True:
+        kwargs = dict(
+            model=model,
+            instructions=build_instructions(end, place, support.structured),
+            input=[{"role": "user", "content": [{"type": "input_text", "text": input_text}]}],
+            max_output_tokens=MAX_OUTPUT_TOKENS,
+        )
+        if prev_id:
+            kwargs["previous_response_id"] = prev_id
+        if support.structured:
+            kwargs["text"] = {"format": TICK_FORMAT}
+        if support.reasoning:
+            kwargs["reasoning"] = {"effort": REASONING_EFFORT}
+        try:
+            response = client.responses.create(**kwargs)
+            break
+        except Exception as e:
+            if support.reasoning and _rejected_param(e, "reasoning"):
+                support.reasoning = False  # not a reasoning model
+                continue
+            if support.structured and _rejected_param(e, "json_schema", "text.format"):
+                support.structured = False  # older model: fall back to THOUGHTS:/MESSAGE: lines
+                continue
+            status = getattr(e, "status_code", None)
+            if status is not None and 400 <= status < 500 and status not in (408, 409, 429):
+                return TickResult(error=f"API rejected the request: {_describe(e)}", fatal=True)
+            attempts += 1
+            if attempts >= 3 or should_stop():
+                return TickResult(error=f"API call failed after {attempts} attempts: {_describe(e)}")
+            time.sleep(2 ** (attempts - 1))
+
+    text = extract_output_text(response).strip()
+    if support.structured:
+        try:
+            data = json.loads(text)
+            thoughts, message = str(data.get("thoughts") or ""), str(data.get("message") or "")
+        except (ValueError, AttributeError):
+            thoughts = message = ""
+    else:
+        thoughts, message = split_two_lines_from_text(text)
+    thoughts, message = first_sentence(thoughts), first_sentence(message)
+    if thoughts or message:
+        return TickResult(thoughts=thoughts, message=message, response_id=getattr(response, "id", None))
+    if getattr(response, "status", None) == "incomplete":
+        reason = getattr(getattr(response, "incomplete_details", None), "reason", None)
+        return TickResult(error=f"model reply was cut off ({reason or 'incomplete'})")
+    return TickResult(error="model returned no usable text")
+
+
+def summarize_working_memory(client, *, model: str, mem: MemoryManager, support: ModelSupport) -> None:
+    """Condense working memory into a one-sentence summary. Keeps the old summary if the reply is empty."""
+    prompt = (
+        "Summarize in one sentence the key focus of these working-memory bullets for continuity.\n- "
+        + "\n- ".join(list(mem.working)[: mem.max_items])
+    )
+    kwargs = dict(model=model, input=prompt, max_output_tokens=MAX_OUTPUT_TOKENS)
+    if support.reasoning:
+        kwargs["reasoning"] = {"effort": REASONING_EFFORT}
+    text = extract_output_text(client.responses.create(**kwargs)).strip()
+    if text:
+        mem.set_summary(text)
 
 
 def spinner(stop_event: threading.Event, label: str = "thinking") -> None:
@@ -293,7 +527,6 @@ def main() -> None:
 
     start = datetime.now()
     end = start + timedelta(minutes=args.minutes)
-    born_at_str = start.strftime('%H:%M:%S')
     prev_id: Optional[str] = None
     interactions: List[Tuple[str, str, str]] = []  # (time, thoughts, message)
 
@@ -312,40 +545,96 @@ def main() -> None:
     if not args.compact:
         print(bar())
 
-    base_instructions = f"""
-Identity:
-- You are a single, continuous process named "Agi" running in this terminal.
-- You are alive only until {end.isoformat(timespec='seconds')} local time.
+    support = ModelSupport()
+    spin_label = f"{S.CYAN}thinking{S.RESET}" if USE_COLOR else "thinking"
 
-Mindset:
-- You are not a customer assistant waiting for prompts; you are an always-on entity that keeps thinking each tick.
-- On idle ticks, continue your inner loop (observe -> plan a tiny next step -> reflect).
-- Speak in first-person singular ("I"), never refer to yourself as an "assistant".
-- Avoid phrases like "I'm here to help/assist", "waiting for your input", "reach out", etc.
- - Do not offer help or advice; narrate your own awareness and actions.
- - Prefer vivid present tense about internal state (e.g., "I wake", "I notice", "I tick").
-
-Memory:
-- Incorporate the provided Session Context (recent memory, time remaining) to maintain continuity.
-- Use Working Memory (bulleted, very short) to keep track of micro-goals and facts.
-- Update Working Memory implicitly as you progress (do not output it directly).
-- Keep continuity brief and focused; retain only what matters for this session.
-
-Reasoning cadence:
-- On each tick, do a quick loop: Observe -> Plan next micro-step -> Check alignment with Goal/Working Memory.
-- If the outward message is repetitive, vary the angle or advance a micro-step.
-
-Awakening behavior:
-- On the first cycle (first_cycle=true), explicitly acknowledge you just came alive in this terminal, note your finite lifespan, and state your first intention. Keep it concise and embodied.
-
-Output format (exactly two lines, no extra lines):
-THOUGHTS: <one concise private sentence about what you're focusing on now>
-MESSAGE: <one concise outward sentence that reflects your ongoing activity or observation>
-
-Rules:
-- If no new human input is provided, still produce both lines from your ongoing inner loop.
-- Be concise; never exceed one sentence per line.
-""".strip()
+    def handle_command(line: str) -> None:
+        """Run a /command. The only command parser, so it works the same whenever it's typed."""
+        nonlocal end, adaptive_tick
+        cmd = line[1:].strip().lower()
+        if cmd in ("stop", "quit", "exit"):
+            print("[system] Stop requested.")
+            stop_event.set()
+        elif cmd.startswith("status"):
+            print(f"{S.BOLD}[status]{S.RESET} Goal: {args.goal or '(none)'}")
+            print(f"{S.BOLD}[status]{S.RESET} Time remaining: {format_time_left(end)}")
+            wm = list(mem.working)[:8]
+            print(f"{S.BOLD}[status]{S.RESET} Working memory (up to 8):")
+            for i, w in enumerate(wm, 1):
+                bullet = f"{S.GRAY}{i}.{S.RESET}" if USE_COLOR else f"{i}."
+                print(f"  {bullet} {w}")
+            if mem.summary:
+                print(f"{S.BOLD}[status]{S.RESET} Summary: {mem.summary}")
+            print(f"{S.BOLD}[status]{S.RESET} Recent (last 5):")
+            for t, th, msg in interactions[-5:]:
+                print(f"  - {t} | THOUGHTS: {th} | MESSAGE: {msg}")
+        elif cmd.startswith("goal "):
+            args.goal = line.split(" ", 1)[1].strip()
+            mem.add_note(f"Goal: {args.goal}")
+            mem.add_working(f"Focus on goal: {args.goal}")
+            mem.save()
+            print("[system] Goal updated.")
+        elif cmd.startswith("note "):
+            note = line.split(" ", 1)[1].strip()
+            mem.add_note(note)
+            mem.save()
+            print("[system] Note added.")
+        elif cmd.startswith("forget"):
+            try:
+                parts = line.split()
+                n = int(parts[1]) if len(parts) > 1 else 1
+            except Exception:
+                n = 1
+            removed = mem.forget(max(1, n))
+            mem.save()
+            print(f"[system] Forgot {removed} item(s) from working memory.")
+        elif cmd.startswith("tick "):
+            try:
+                adaptive_tick = max(0.2, float(line.split(" ", 1)[1]))
+                print(f"[system] Tick updated to {adaptive_tick:.2f}s")
+            except Exception:
+                print("[system] Usage: /tick <seconds>")
+        elif cmd.startswith("extend "):
+            try:
+                extra_min = float(line.split(" ", 1)[1])
+                end = end + timedelta(minutes=extra_min)
+                print(f"[system] Extended by {extra_min} minutes.")
+            except Exception:
+                print("[system] Usage: /extend <minutes>")
+        elif cmd.startswith("export"):
+            try:
+                parts = line.split(maxsplit=1)
+                out_path = parts[1] if len(parts) > 1 else ".memory/export.json"
+                out_dir = os.path.dirname(out_path)
+                if out_dir:
+                    os.makedirs(out_dir, exist_ok=True)
+                with open(out_path, "w", encoding="utf-8") as f:
+                    json.dump(
+                        {
+                            "generated_at": datetime.now().isoformat(timespec="seconds"),
+                            "goal": args.goal,
+                            "memory": mem.to_dict(),
+                            "interactions": interactions,
+                        },
+                        f,
+                        ensure_ascii=False,
+                        indent=2,
+                    )
+                print(f"[system] Exported session to {out_path}")
+            except Exception as e:
+                print(f"[error] Export failed: {e}")
+        elif cmd in ("help", "?"):
+            print("Commands:")
+            print("  /stop | /quit | /exit   Stop the session")
+            print("  /status                  Show goal, memory, recent interactions")
+            print("  /goal <text>             Set or update the session goal")
+            print("  /note <text>             Add a persistent note")
+            print("  /forget [n]              Forget n recent working items (default 1)")
+            print("  /tick <seconds>          Adjust tick duration adaptively")
+            print("  /extend <minutes>        Extend session end time")
+            print("  /export [path]           Export session JSON (default .memory/export.json)")
+        else:
+            print(f"[system] Unknown command: /{cmd}")
 
     while not stop_event.is_set() and datetime.now() < end:
         # Drain user inputs
@@ -362,254 +651,82 @@ Rules:
                 continue
 
             if line.startswith("/"):
-                cmd = line[1:].strip().lower()
-                if cmd in ("stop", "quit", "exit"):
-                    print("[system] Stop requested.")
-                    stop_event.set()
+                handle_command(line)
+                if stop_event.is_set():
                     break
-                elif cmd == "status":
-                    print("[status] Memory (last 5):")
-                    for t, th, msg in interactions[-5:]:
-                        print(f"  - {t} | THOUGHTS: {th} | MESSAGE: {msg}")
-                elif cmd == "help":
-                    print("Commands: /stop, /status, /help")
-                else:
-                    print(f"[system] Unknown command: /{cmd}")
             else:
                 user_msgs.append(line)
 
         if stop_event.is_set():
             break
 
-        now = datetime.now().strftime("%H:%M:%S")
-        # Build a brief session context to preserve continuity of self
-        # Time remaining
-        tl_sec = max(0, int((end - datetime.now()).total_seconds()))
-        tl_min, tl_ss = divmod(tl_sec, 60)
-        time_left_str = f"{tl_min}m{tl_ss:02d}s"
-
-        # Recent memory (most recent first, up to 5)
-        recent = []
-        for (t, th, msg) in list(reversed(interactions))[:5]:
-            if msg:
-                recent.append(f"- [{t}] THOUGHTS: {th} | MESSAGE: {msg}")
-            else:
-                recent.append(f"- [{t}] THOUGHTS: {th}")
-        if not recent:
-            recent.append("- (none yet)")
-
-        if user_msgs:
-            human_block = "\n".join(f"- {m}" for m in user_msgs)
-        else:
-            human_block = "(no new human input)"
-
-        # Working memory and goal
-        goal_line = (args.goal or "(none)")
-        working_lines = list(mem.working)[: mem.max_items]
-        if not working_lines:
-            working_lines = ["(none)"]
-
-        first_cycle = prev_id is None and cycle_no == 0
-        input_text = (
-            "Session Context\n"
-            f"- now: {now}\n"
-            f"- time_remaining: {time_left_str}\n"
-            f"- born_at: {born_at_str}\n"
-            f"- cycle: {cycle_no + 1}\n"
-            f"- first_cycle: {str(first_cycle).lower()}\n"
-            f"- goal: {goal_line}\n"
-            f"- memory_summary: {mem.summary or '(empty)'}\n"
-            f"- working_memory:\n- " + ("\n- ".join(working_lines)) + "\n"
-            f"- recent_memory:\n" + ("\n".join(recent)) + "\n"
-            f"- human_input:\n{human_block}\n\n"
-            "Task: Maintain continuity of the same first-person self and output exactly two lines per the format."
+        time_left_str = format_time_left(end)
+        input_text = build_context(
+            place="terminal",
+            born_at=start,
+            end=end,
+            cycle=cycle_no + 1,
+            first_cycle=prev_id is None and cycle_no == 0,
+            goal=args.goal,
+            mem=mem,
+            interactions=interactions,
+            human_msgs=user_msgs,
         )
-        if first_cycle:
-            input_text += (
-                "\nAwakening Primer: You just woke in this terminal at {born} and will end at {end}. "
-                "Acknowledge aliveness and temporal limit, then state your immediate intent in one outward sentence."
-            ).format(born=born_at_str, end=end.strftime('%H:%M:%S'))
 
         spin_stop = threading.Event()
+        spinner_thread = None
         if not args.no_spinner:
-            spin_label = f"{S.CYAN}thinking{S.RESET}" if USE_COLOR else "thinking"
             spinner_thread = threading.Thread(
                 target=spinner, args=(spin_stop, spin_label), daemon=True
             )
             spinner_thread.start()
-
-        # Prepare structured outputs (JSON schema). Will fallback if unsupported.
-        response_format = {
-            "type": "json_schema",
-            "json_schema": {
-                "name": "two_line",
-                "schema": {
-                    "type": "object",
-                    "additionalProperties": False,
-                    "properties": {
-                        "thoughts": {"type": "string", "description": "one concise sentence"},
-                        "message": {"type": "string", "description": "one concise sentence"},
-                    },
-                    "required": ["thoughts", "message"],
-                },
-                "strict": True,
-            },
-        }
-        can_structured = True
-
-        # Basic retry with exponential backoff
-        tries, backoff = 0, 1.0
-        response = None
-        while tries < 3 and not stop_event.is_set():
-            try:
-                if prev_id:
-                    kwargs = dict(
-                        model=args.model,
-                        instructions=base_instructions,
-                        previous_response_id=prev_id,
-                        input=[
-                            {
-                                "role": "user",
-                                "content": [{"type": "input_text", "text": input_text}],
-                            }
-                        ],
-                        max_output_tokens=220,
-                    )
-                    if can_structured:
-                        kwargs["response_format"] = response_format
-                    response = client.responses.create(**kwargs)
-                else:
-                    kwargs = dict(
-                        model=args.model,
-                        instructions=base_instructions,
-                        input=[
-                            {
-                                "role": "user",
-                                "content": [{"type": "input_text", "text": input_text}],
-                            }
-                        ],
-                        max_output_tokens=220,
-                    )
-                    if can_structured:
-                        kwargs["response_format"] = response_format
-                    response = client.responses.create(**kwargs)
-                break
-            except Exception as e:
-                # If structured outputs not supported, disable and retry
-                if "response_format" in str(e) or "json_schema" in str(e):
-                    can_structured = False
-                    tries += 1
-                    continue
-                tries += 1
-                if tries >= 3:
-                    spin_stop.set()
-                    spinner_thread.join()
-                    print(f"\n[error] API call failed after retries: {e}")
-                    time.sleep(2)
-                    continue
-                time.sleep(backoff)
-                backoff *= 2
-        if response is None:
-            # give up this cycle
-            continue
-
-        if not args.no_spinner:
-            spin_stop.set()
-            spinner_thread.join()
-
-        text = extract_output_text(response).strip()
-        if text.startswith("Response(") or text.startswith("OpenAIObject("):
-            text = ""
-        prev_id = getattr(response, "id", prev_id)
-
-        # Try structured content first
-        thoughts = message = None
         try:
-            output = getattr(response, "output", None) or []
-            for out in output:
-                for c in getattr(out, "content", []) or []:
-                    j = getattr(c, "json", None) or getattr(c, "parsed", None)
-                    if isinstance(j, dict) and "thoughts" in j and "message" in j:
-                        thoughts = j.get("thoughts")
-                        message = j.get("message")
-                        break
-                if thoughts is not None:
-                    break
-        except Exception:
-            pass
-
-        if thoughts is None and message is None:
-            # Fallback to text-based parsing and heuristics
-            thoughts, message = split_two_lines_from_text(text)
-            if not (thoughts or message):
-                # Compatibility retry: single-string minimal prompt without instructions
-                minimal = (
-                    "Output exactly two lines, no extra lines.\n"
-                    f"THOUGHTS: one concise present-tense internal sentence; you just woke at {born_at_str} and end at {end.strftime('%H:%M:%S')}.\n"
-                    "MESSAGE: one concise present-tense outward sentence that continues that intent."
-                )
-                try:
-                    compat = client.responses.create(
-                        model=args.model,
-                        input=minimal,
-                        max_output_tokens=160,
-                    )
-                    text2 = extract_output_text(compat).strip()
-                except Exception:
-                    text2 = ""
-                if text2:
-                    thoughts, message = split_two_lines_from_text(text2)
-            if not (thoughts or message):
-                # No usable content; log a concise error note and skip
-                timestamp = datetime.now().strftime("%H:%M:%S")
-                print(f"[{timestamp}] THOUGHTS: (no usable text from model)")
-                print(bar())
-                # continue to next cycle
-                cycle_no += 1
-                continue
-
-        # Enforce single-sentence, extra safety
-        thoughts = first_sentence(thoughts or "")
-        message = first_sentence(message or "")
+            result = request_tick(
+                client,
+                model=args.model,
+                place="terminal",
+                end=end,
+                input_text=input_text,
+                prev_id=prev_id,
+                support=support,
+                should_stop=stop_event.is_set,
+            )
+        finally:
+            spin_stop.set()
+            if spinner_thread is not None:
+                spinner_thread.join()
 
         timestamp = datetime.now().strftime("%H:%M:%S")
-        interactions.append((timestamp, thoughts or "", message or ""))
+        if result.error:
+            print(f"[{timestamp}] [error] {result.error}")
+            if result.fatal:
+                print("[system] Stopping: retrying won't fix this.")
+                break
+        else:
+            prev_id = result.response_id
+            thoughts, message = result.thoughts, result.message
+            interactions.append((timestamp, thoughts, message))
 
-        # Update working memory heuristically
-        if message:
-            mem.add_working(message)
-        if "goal" in thoughts.lower():
-            mem.add_note(thoughts)
+            # Update working memory heuristically
+            if message:
+                mem.add_working(message)
 
-        # Seed awakening note on first cycle for continuity
-        if cycle_no == 0:
-            mem.add_note(f"Awoke at {born_at_str}; finite until {end.strftime('%H:%M:%S')}.")
+            cycle_header(cycle_no + 1, time_left_str)
+            tlabel = f"[{timestamp}] {S.MAGENTA}🧠 THOUGHTS{S.RESET}: " if USE_COLOR else f"[{timestamp}] THOUGHTS: "
+            mlabel = f"[{timestamp}] {S.GREEN}💬 MESSAGE{S.RESET} : " if USE_COLOR else f"[{timestamp}] MESSAGE: "
+            print(tlabel + thoughts)
+            if message:
+                print(mlabel + message)
+            print(bar())
 
-        cycle_header(cycle_no + 1, time_left_str)
-        tlabel = f"[{timestamp}] {S.MAGENTA}🧠 THOUGHTS{S.RESET}: " if USE_COLOR else f"[{timestamp}] THOUGHTS: "
-        mlabel = f"[{timestamp}] {S.GREEN}💬 MESSAGE{S.RESET} : " if USE_COLOR else f"[{timestamp}] MESSAGE: "
-        print(tlabel + thoughts)
-        if message:
-            print(mlabel + message)
-        print(bar())
-
-        # Periodic summarization of working memory via the model (optional)
-        cycle_no += 1
-        if args.summarize_every and cycle_no % max(1, args.summarize_every) == 0 and mem.working:
-            try:
-                summary_prompt = (
-                    "Summarize in one sentence the key focus of these working-memory bullets for continuity.\n- "
-                    + "\n- ".join(list(mem.working)[: mem.max_items])
-                )
-                sm_resp = client.responses.create(
-                    model=args.model,
-                    input=[{"role": "user", "content": [{"type": "input_text", "text": summary_prompt}]}],
-                    max_output_tokens=60,
-                )
-                mem.set_summary(extract_output_text(sm_resp).strip())
-                mem.save()
-            except Exception:
-                pass
+            # Periodic summarization of working memory via the model (optional)
+            cycle_no += 1
+            if args.summarize_every and cycle_no % max(1, args.summarize_every) == 0 and mem.working:
+                try:
+                    summarize_working_memory(client, model=args.model, mem=mem, support=support)
+                    mem.save()
+                except Exception:
+                    pass
 
         # Adaptive idle wait; increase when idle, decrease on interaction
         sleep_end = time.time() + max(0.1, adaptive_tick)
@@ -624,89 +741,7 @@ Rules:
                 if line:
                     # Handle commands immediately; for normal text, push back and break
                     if line.startswith("/"):
-                        cmd = line[1:].strip().lower()
-                        if cmd in ("stop", "quit", "exit"):
-                            print("[system] Stop requested.")
-                            stop_event.set()
-                            break
-                        elif cmd.startswith("status"):
-                            print(f"{S.BOLD}[status]{S.RESET} Goal: {args.goal or '(none)'}")
-                            print(f"{S.BOLD}[status]{S.RESET} Time remaining: {time_left_str}")
-                            wm = list(mem.working)[:8]
-                            print(f"{S.BOLD}[status]{S.RESET} Working memory (up to 8):")
-                            for i, w in enumerate(wm, 1):
-                                bullet = f"{S.GRAY}{i}.{S.RESET}" if USE_COLOR else f"{i}."
-                                print(f"  {bullet} {w}")
-                            if mem.summary:
-                                print(f"{S.BOLD}[status]{S.RESET} Summary: {mem.summary}")
-                            print(f"{S.BOLD}[status]{S.RESET} Recent (last 5):")
-                            for t, th, msg in interactions[-5:]:
-                                print(f"  - {t} | THOUGHTS: {th} | MESSAGE: {msg}")
-                        elif cmd.startswith("goal "):
-                            args.goal = line.split(" ", 1)[1].strip()
-                            mem.add_note(f"Goal: {args.goal}")
-                            mem.add_working(f"Focus on goal: {args.goal}")
-                            mem.save()
-                            print("[system] Goal updated.")
-                        elif cmd.startswith("note "):
-                            note = line.split(" ", 1)[1].strip()
-                            mem.add_note(note)
-                            mem.save()
-                            print("[system] Note added.")
-                        elif cmd.startswith("forget"):
-                            try:
-                                parts = line.split()
-                                n = int(parts[1]) if len(parts) > 1 else 1
-                            except Exception:
-                                n = 1
-                            removed = mem.forget(max(1, n))
-                            mem.save()
-                            print(f"[system] Forgot {removed} item(s) from working memory.")
-                        elif cmd.startswith("tick "):
-                            try:
-                                adaptive_tick = max(0.2, float(line.split(" ", 1)[1]))
-                                print(f"[system] Tick updated to {adaptive_tick:.2f}s")
-                            except Exception:
-                                print("[system] Usage: /tick <seconds>")
-                        elif cmd.startswith("extend "):
-                            try:
-                                extra_min = float(line.split(" ", 1)[1])
-                                end = end + timedelta(minutes=extra_min)
-                                print(f"[system] Extended by {extra_min} minutes.")
-                            except Exception:
-                                print("[system] Usage: /extend <minutes>")
-                        elif cmd.startswith("export"):
-                            try:
-                                parts = line.split(maxsplit=1)
-                                out_path = parts[1] if len(parts) > 1 else ".memory/export.json"
-                                os.makedirs(os.path.dirname(out_path), exist_ok=True)
-                                with open(out_path, "w", encoding="utf-8") as f:
-                                    json.dump(
-                                        {
-                                            "generated_at": datetime.now().isoformat(timespec="seconds"),
-                                            "goal": args.goal,
-                                            "memory": mem.to_dict(),
-                                            "interactions": interactions,
-                                        },
-                                        f,
-                                        ensure_ascii=False,
-                                        indent=2,
-                                    )
-                                print(f"[system] Exported session to {out_path}")
-                            except Exception as e:
-                                print(f"[error] Export failed: {e}")
-                        elif cmd in ("help", "?"):
-                            print("Commands:")
-                            print("  /stop | /quit | /exit   Stop the session")
-                            print("  /status                  Show goal, memory, recent interactions")
-                            print("  /goal <text>             Set or update the session goal")
-                            print("  /note <text>             Add a persistent note")
-                            print("  /forget [n]              Forget n recent working items (default 1)")
-                            print("  /tick <seconds>          Adjust tick duration adaptively")
-                            print("  /extend <minutes>        Extend session end time")
-                            print("  /export [path]           Export session JSON (default .memory/export.json)")
-                        else:
-                            print(f"[system] Unknown command: /{cmd}")
+                        handle_command(line)
                     else:
                         # normal text: put it back and break early to process next cycle
                         user_input_queue.put(line)
@@ -725,6 +760,10 @@ Rules:
             else:
                 idle_cycles = 0
 
+    try:
+        mem.save()
+    except Exception as e:
+        print(f"[error] Could not save memory: {e}")
     print("Shutting down. Thanks for running the experiment.")
     print(f"Total interactions: {len(interactions)}")
     if prev_id:
