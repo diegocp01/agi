@@ -158,7 +158,9 @@ class MemoryManager:
         p = path or self.path
         if not p:
             return
-        os.makedirs(os.path.dirname(p), exist_ok=True)
+        d = os.path.dirname(p)
+        if d:
+            os.makedirs(d, exist_ok=True)
         with open(p, "w", encoding="utf-8") as f:
             json.dump(self.to_dict(), f, ensure_ascii=False, indent=2)
 
@@ -546,6 +548,94 @@ def main() -> None:
     support = ModelSupport()
     spin_label = f"{S.CYAN}thinking{S.RESET}" if USE_COLOR else "thinking"
 
+    def handle_command(line: str) -> None:
+        """Run a /command. The only command parser, so it works the same whenever it's typed."""
+        nonlocal end, adaptive_tick
+        cmd = line[1:].strip().lower()
+        if cmd in ("stop", "quit", "exit"):
+            print("[system] Stop requested.")
+            stop_event.set()
+        elif cmd.startswith("status"):
+            print(f"{S.BOLD}[status]{S.RESET} Goal: {args.goal or '(none)'}")
+            print(f"{S.BOLD}[status]{S.RESET} Time remaining: {format_time_left(end)}")
+            wm = list(mem.working)[:8]
+            print(f"{S.BOLD}[status]{S.RESET} Working memory (up to 8):")
+            for i, w in enumerate(wm, 1):
+                bullet = f"{S.GRAY}{i}.{S.RESET}" if USE_COLOR else f"{i}."
+                print(f"  {bullet} {w}")
+            if mem.summary:
+                print(f"{S.BOLD}[status]{S.RESET} Summary: {mem.summary}")
+            print(f"{S.BOLD}[status]{S.RESET} Recent (last 5):")
+            for t, th, msg in interactions[-5:]:
+                print(f"  - {t} | THOUGHTS: {th} | MESSAGE: {msg}")
+        elif cmd.startswith("goal "):
+            args.goal = line.split(" ", 1)[1].strip()
+            mem.add_note(f"Goal: {args.goal}")
+            mem.add_working(f"Focus on goal: {args.goal}")
+            mem.save()
+            print("[system] Goal updated.")
+        elif cmd.startswith("note "):
+            note = line.split(" ", 1)[1].strip()
+            mem.add_note(note)
+            mem.save()
+            print("[system] Note added.")
+        elif cmd.startswith("forget"):
+            try:
+                parts = line.split()
+                n = int(parts[1]) if len(parts) > 1 else 1
+            except Exception:
+                n = 1
+            removed = mem.forget(max(1, n))
+            mem.save()
+            print(f"[system] Forgot {removed} item(s) from working memory.")
+        elif cmd.startswith("tick "):
+            try:
+                adaptive_tick = max(0.2, float(line.split(" ", 1)[1]))
+                print(f"[system] Tick updated to {adaptive_tick:.2f}s")
+            except Exception:
+                print("[system] Usage: /tick <seconds>")
+        elif cmd.startswith("extend "):
+            try:
+                extra_min = float(line.split(" ", 1)[1])
+                end = end + timedelta(minutes=extra_min)
+                print(f"[system] Extended by {extra_min} minutes.")
+            except Exception:
+                print("[system] Usage: /extend <minutes>")
+        elif cmd.startswith("export"):
+            try:
+                parts = line.split(maxsplit=1)
+                out_path = parts[1] if len(parts) > 1 else ".memory/export.json"
+                out_dir = os.path.dirname(out_path)
+                if out_dir:
+                    os.makedirs(out_dir, exist_ok=True)
+                with open(out_path, "w", encoding="utf-8") as f:
+                    json.dump(
+                        {
+                            "generated_at": datetime.now().isoformat(timespec="seconds"),
+                            "goal": args.goal,
+                            "memory": mem.to_dict(),
+                            "interactions": interactions,
+                        },
+                        f,
+                        ensure_ascii=False,
+                        indent=2,
+                    )
+                print(f"[system] Exported session to {out_path}")
+            except Exception as e:
+                print(f"[error] Export failed: {e}")
+        elif cmd in ("help", "?"):
+            print("Commands:")
+            print("  /stop | /quit | /exit   Stop the session")
+            print("  /status                  Show goal, memory, recent interactions")
+            print("  /goal <text>             Set or update the session goal")
+            print("  /note <text>             Add a persistent note")
+            print("  /forget [n]              Forget n recent working items (default 1)")
+            print("  /tick <seconds>          Adjust tick duration adaptively")
+            print("  /extend <minutes>        Extend session end time")
+            print("  /export [path]           Export session JSON (default .memory/export.json)")
+        else:
+            print(f"[system] Unknown command: /{cmd}")
+
     while not stop_event.is_set() and datetime.now() < end:
         # Drain user inputs
         user_msgs: List[str] = []
@@ -561,19 +651,9 @@ def main() -> None:
                 continue
 
             if line.startswith("/"):
-                cmd = line[1:].strip().lower()
-                if cmd in ("stop", "quit", "exit"):
-                    print("[system] Stop requested.")
-                    stop_event.set()
+                handle_command(line)
+                if stop_event.is_set():
                     break
-                elif cmd == "status":
-                    print("[status] Memory (last 5):")
-                    for t, th, msg in interactions[-5:]:
-                        print(f"  - {t} | THOUGHTS: {th} | MESSAGE: {msg}")
-                elif cmd == "help":
-                    print("Commands: /stop, /status, /help")
-                else:
-                    print(f"[system] Unknown command: /{cmd}")
             else:
                 user_msgs.append(line)
 
@@ -661,89 +741,7 @@ def main() -> None:
                 if line:
                     # Handle commands immediately; for normal text, push back and break
                     if line.startswith("/"):
-                        cmd = line[1:].strip().lower()
-                        if cmd in ("stop", "quit", "exit"):
-                            print("[system] Stop requested.")
-                            stop_event.set()
-                            break
-                        elif cmd.startswith("status"):
-                            print(f"{S.BOLD}[status]{S.RESET} Goal: {args.goal or '(none)'}")
-                            print(f"{S.BOLD}[status]{S.RESET} Time remaining: {time_left_str}")
-                            wm = list(mem.working)[:8]
-                            print(f"{S.BOLD}[status]{S.RESET} Working memory (up to 8):")
-                            for i, w in enumerate(wm, 1):
-                                bullet = f"{S.GRAY}{i}.{S.RESET}" if USE_COLOR else f"{i}."
-                                print(f"  {bullet} {w}")
-                            if mem.summary:
-                                print(f"{S.BOLD}[status]{S.RESET} Summary: {mem.summary}")
-                            print(f"{S.BOLD}[status]{S.RESET} Recent (last 5):")
-                            for t, th, msg in interactions[-5:]:
-                                print(f"  - {t} | THOUGHTS: {th} | MESSAGE: {msg}")
-                        elif cmd.startswith("goal "):
-                            args.goal = line.split(" ", 1)[1].strip()
-                            mem.add_note(f"Goal: {args.goal}")
-                            mem.add_working(f"Focus on goal: {args.goal}")
-                            mem.save()
-                            print("[system] Goal updated.")
-                        elif cmd.startswith("note "):
-                            note = line.split(" ", 1)[1].strip()
-                            mem.add_note(note)
-                            mem.save()
-                            print("[system] Note added.")
-                        elif cmd.startswith("forget"):
-                            try:
-                                parts = line.split()
-                                n = int(parts[1]) if len(parts) > 1 else 1
-                            except Exception:
-                                n = 1
-                            removed = mem.forget(max(1, n))
-                            mem.save()
-                            print(f"[system] Forgot {removed} item(s) from working memory.")
-                        elif cmd.startswith("tick "):
-                            try:
-                                adaptive_tick = max(0.2, float(line.split(" ", 1)[1]))
-                                print(f"[system] Tick updated to {adaptive_tick:.2f}s")
-                            except Exception:
-                                print("[system] Usage: /tick <seconds>")
-                        elif cmd.startswith("extend "):
-                            try:
-                                extra_min = float(line.split(" ", 1)[1])
-                                end = end + timedelta(minutes=extra_min)
-                                print(f"[system] Extended by {extra_min} minutes.")
-                            except Exception:
-                                print("[system] Usage: /extend <minutes>")
-                        elif cmd.startswith("export"):
-                            try:
-                                parts = line.split(maxsplit=1)
-                                out_path = parts[1] if len(parts) > 1 else ".memory/export.json"
-                                os.makedirs(os.path.dirname(out_path), exist_ok=True)
-                                with open(out_path, "w", encoding="utf-8") as f:
-                                    json.dump(
-                                        {
-                                            "generated_at": datetime.now().isoformat(timespec="seconds"),
-                                            "goal": args.goal,
-                                            "memory": mem.to_dict(),
-                                            "interactions": interactions,
-                                        },
-                                        f,
-                                        ensure_ascii=False,
-                                        indent=2,
-                                    )
-                                print(f"[system] Exported session to {out_path}")
-                            except Exception as e:
-                                print(f"[error] Export failed: {e}")
-                        elif cmd in ("help", "?"):
-                            print("Commands:")
-                            print("  /stop | /quit | /exit   Stop the session")
-                            print("  /status                  Show goal, memory, recent interactions")
-                            print("  /goal <text>             Set or update the session goal")
-                            print("  /note <text>             Add a persistent note")
-                            print("  /forget [n]              Forget n recent working items (default 1)")
-                            print("  /tick <seconds>          Adjust tick duration adaptively")
-                            print("  /extend <minutes>        Extend session end time")
-                            print("  /export [path]           Export session JSON (default .memory/export.json)")
-                        else:
-                            print(f"[system] Unknown command: /{cmd}")
+                        handle_command(line)
                     else:
                         # normal text: put it back and break early to process next cycle
                         user_input_queue.put(line)
@@ -762,6 +760,10 @@ def main() -> None:
             else:
                 idle_cycles = 0
 
+    try:
+        mem.save()
+    except Exception as e:
+        print(f"[error] Could not save memory: {e}")
     print("Shutting down. Thanks for running the experiment.")
     print(f"Total interactions: {len(interactions)}")
     if prev_id:
