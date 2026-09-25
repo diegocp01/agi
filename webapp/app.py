@@ -37,6 +37,8 @@ app = Flask(__name__)
 
 # Stop a session whose ticks keep failing instead of spending API calls until it times out.
 MAX_FAILED_TICKS = 3
+# Upper bound on a session's remaining lifetime, for /start and /extend.
+MAX_MINUTES = 60
 
 
 class Session:
@@ -132,10 +134,15 @@ class Session:
                     elif cmd.startswith("extend "):
                         try:
                             extra_min = float(line.split(" ", 1)[1])
-                            self.end = self.end + timedelta(minutes=extra_min)
-                            self.sse_q.put({"type": "status", "event": "extend", "minutes": extra_min, "end": self.end.strftime('%H:%M:%S')})
+                            new_end = self.end + timedelta(minutes=extra_min)
                         except Exception:
                             self.sse_q.put({"type": "error", "message": "Usage: /extend <minutes>"})
+                            continue
+                        if new_end - datetime.now() > timedelta(minutes=MAX_MINUTES):
+                            self.sse_q.put({"type": "error", "message": f"Can't extend past {MAX_MINUTES} minutes from now."})
+                            continue
+                        self.end = new_end
+                        self.sse_q.put({"type": "status", "event": "extend", "minutes": extra_min, "end": self.end.isoformat(timespec='seconds')})
                     else:
                         self.sse_q.put({"type": "error", "message": f"Unknown command: /{cmd}"})
                 else:
@@ -230,8 +237,13 @@ def index():
 @app.post("/start")
 def start_session():
     data = request.get_json(force=True) if request.is_json else request.form
-    minutes = float(data.get("minutes", 5))
-    tick = float(data.get("tick", 5))
+    try:
+        minutes = float(data.get("minutes", 5))
+        tick = float(data.get("tick", 5))
+    except (TypeError, ValueError):
+        return jsonify({"error": "minutes and tick must be numbers"}), 400
+    if not 0 < minutes <= MAX_MINUTES:
+        return jsonify({"error": f"minutes must be more than 0 and at most {MAX_MINUTES}"}), 400
     model = str(data.get("model", os.getenv("OPENAI_MODEL", "gpt-4o-mini"))).strip()
     goal = str(data.get("goal", "")).strip()
 
@@ -252,7 +264,7 @@ def start_session():
                 test_resp = tmp.responses.create(
                     model=model,
                     input="Test",
-                    max_output_tokens=10,
+                    max_output_tokens=16,
                 )
                 # If we get here, the model is valid
             except Exception as test_e:
@@ -381,5 +393,12 @@ def test_model():
 
 
 if __name__ == "__main__":
-    # Simple dev server
-    app.run(host="0.0.0.0", port=5001, debug=True, threaded=True)
+    # Simple dev server. Local-only by default: there is no login, so anyone who can
+    # reach it can spend your API key. Set HOST=0.0.0.0 to expose it on your network,
+    # and FLASK_DEBUG=1 for the interactive debugger (never on an exposed server).
+    app.run(
+        host=os.getenv("HOST", "127.0.0.1"),
+        port=int(os.getenv("PORT", "5001")),
+        debug=os.getenv("FLASK_DEBUG") == "1",
+        threaded=True,
+    )
