@@ -1,85 +1,34 @@
 # Model Compatibility Fix
 
 ## Problem
-The webapp was failing with newer models like GPT-5, showing the error:
+With GPT-5, the web app stopped with:
 ```
 [error] No usable text returned by the model.
 ```
 
-## Root Cause
-The issue was in the `extract_output_text` function which wasn't properly handling different response formats from various OpenAI models. Some models return responses in different structures, and the function wasn't robust enough to extract text from all formats.
+## Root cause
+GPT-5 is a reasoning model. Its hidden reasoning tokens count toward `max_output_tokens`, and the agent
+allowed only 220 (its retries allowed even fewer). The model could spend the whole budget on reasoning and
+come back `incomplete`, with no visible text.
 
-## Fixes Applied
+An earlier fix treated this as a parsing problem. It added more ways to extract text, a fallback to the Chat
+Completions API and extra retries, none of which change the token budget. Those have been removed.
 
-### 1. Enhanced `extract_output_text` Function
-- Added multiple fallback methods to extract text from different response formats
-- Added support for direct content attributes
-- Added string conversion fallback for edge cases
-- Added debug logging to help identify response structures
+A second problem hid behind it: structured output was requested with `response_format`, which the Responses
+API doesn't accept. The SDK rejected it before sending anything, and the code quietly retried without it, so
+the JSON schema was never used.
 
-### 2. API Fallback Mechanism
-- Added automatic fallback from Responses API to Chat Completions API
-- Some models may not support the Responses API format
-- The system now tries Responses API first, then falls back to Chat Completions
+## How it works now
+Every tick goes through `request_tick()` in `alive_agent.py`, which both the CLI and the web app use:
+- It asks for low reasoning effort (`REASONING_EFFORT`) with a 1024-token budget (`MAX_OUTPUT_TOKENS`).
+- It requests structured output via `text.format` with a JSON schema, so replies parse reliably.
+- If a model rejects one of those options (classic models reject `reasoning`; some older ones reject JSON
+  schemas), it drops that option for the rest of the session and retries. Without a schema, it parses
+  `THOUGHTS:` and `MESSAGE:` lines instead.
+- If a reply is still empty, it says why, for example `model reply was cut off (max_output_tokens)`.
+- Errors that retrying can't fix (bad API key, unknown model) stop the session. The web app also stops after
+  3 failed ticks in a row.
 
-### 3. Improved Error Handling
-- Better model validation that tests actual API calls
-- More specific error messages for different failure types
-- Graceful handling of unsupported models
-
-### 4. Enhanced Logging
-- Added logging to track session starts/stops
-- Added debug logging for empty responses
-- Added warning logs for failed operations
-
-### 5. Test Endpoint
-- Added `/test-model` endpoint to debug model compatibility
-- Tests both Responses API and Chat Completions API
-- Returns detailed information about response structures
-
-## Testing
-
-### Test Individual Models
-You can test specific models using the test endpoint:
-
-```bash
-curl -X POST http://localhost:5001/test-model \
-  -H "Content-Type: application/json" \
-  -d '{"model": "gpt-5"}'
-```
-
-### Test Script
-Run the test script to check multiple models:
-
-```bash
-python test_models.py
-```
-
-### Manual Testing
-1. Start the webapp: `python webapp/app.py`
-2. Open http://localhost:5001
-3. Try different models in the UI
-4. Check the console logs for debugging information
-
-## Supported Models
-The fix should now work with:
-- gpt-4o-mini (original working model)
-- gpt-4o
-- gpt-4-turbo
-- gpt-5
-- gpt-5o
-- gpt-5o-mini
-- And other OpenAI models
-
-## Debugging
-If you still encounter issues:
-
-1. Check the console logs for detailed error messages
-2. Use the `/test-model` endpoint to verify model compatibility
-3. Look for "Switching to chat completions API" messages in logs
-4. Check if the model is available in your OpenAI account
-
-## Files Modified
-- `webapp/app.py` - Main application with all fixes
-- `test_models.py` - Test script for debugging
-- `MODEL_COMPATIBILITY_FIX.md` - This documentation
+## Checking a model
+Start a short session with it, in the terminal or the web app. The first tick either works or shows why it
+didn't.

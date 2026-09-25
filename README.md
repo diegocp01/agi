@@ -62,6 +62,8 @@ Memory auto-persists to `.memory/session.json`. Working memory is summarized per
   - `THOUGHTS: <internal note>`
   - `MESSAGE: <outward message>`
 - Accepts user input at any time; inputs are sent on the next loop iteration.
+- Works with reasoning models (GPT-5, o-series) as well as classic ones: it asks for low reasoning effort and
+  drops any request option a model doesn't support. See `MODEL_COMPATIBILITY_FIX.md`.
 - Stops after N minutes (or `/stop`).
 
 ## Awakening Behavior
@@ -98,8 +100,12 @@ export OPENAI_API_KEY=your_real_key_here
 python webapp/app.py
 ```
 
-4) Open http://localhost:5000 and start a session.
+4) Open http://localhost:5001 and start a session.
 
 Notes:
 - The web app uses Server-Sent Events (SSE) to stream updates.
 - Use slash commands in the input: `/goal`, `/note`, `/forget`, `/tick`, `/extend`, `/stop`.
+- The server only listens on this machine, because there is no login and every session spends your API key.
+  Set `HOST=0.0.0.0` to open it to your network, `PORT` to change the port, or `FLASK_DEBUG=1` for Flask's
+  debugger (never together with `HOST=0.0.0.0`).
+- A session's remaining time is capped at 60 minutes, both when it starts and after `/extend`.
