@@ -1,4 +1,5 @@
 import os
+import sys
 import json
 import time
 import queue
@@ -18,147 +19,10 @@ try:
 except Exception:
     OpenAI = None
 
-# Reuse helpers from the CLI agent
-try:
-    from alive_agent import MemoryManager, extract_output_text, first_sentence
-except Exception:
-    # Minimal fallbacks if import path differs
-    from dataclasses import dataclass, field
-    from collections import deque
-    from typing import Deque
-
-    def first_sentence(text: str) -> str:
-        if not text:
-            return ""
-        text = text.strip().replace("\n", " ")
-        for sep in [". ", "! ", "? "]:
-            idx = text.find(sep)
-            if idx != -1:
-                return text[: idx + 1].strip()
-        return (text[:200] + ("…" if len(text) > 200 else "")).strip()
-
-    @dataclass
-    class MemoryManager:
-        max_items: int = 12
-        notes: Deque[str] = field(default_factory=lambda: deque(maxlen=50))
-        working: Deque[str] = field(default_factory=lambda: deque(maxlen=12))
-        summary: str = ""
-        path: Optional[str] = None
-
-        def add_working(self, item: str) -> None:
-            item = item.strip()
-            if item:
-                self.working.appendleft(first_sentence(item))
-
-        def add_note(self, note: str) -> None:
-            note = note.strip()
-            if note:
-                self.notes.appendleft(first_sentence(note))
-
-        def forget(self, n: int = 1) -> int:
-            removed = 0
-            while n > 0 and self.working:
-                self.working.popleft()
-                n -= 1
-                removed += 1
-            return removed
-
-        def set_summary(self, text: str) -> None:
-            self.summary = first_sentence(text)
-
-        def to_dict(self) -> dict:
-            return {"summary": self.summary, "working": list(self.working), "notes": list(self.notes)}
-
-        def save(self, path: Optional[str] = None) -> None:
-            p = path or self.path
-            if not p:
-                return
-            os.makedirs(os.path.dirname(p), exist_ok=True)
-            with open(p, "w", encoding="utf-8") as f:
-                json.dump(self.to_dict(), f, ensure_ascii=False, indent=2)
-
-def extract_output_text(resp) -> str:
-    """Extract text content from various OpenAI response formats."""
-    
-    # Method 1: Direct output_text attribute
-    try:
-        text = getattr(resp, "output_text", None)
-        if text:
-            return text if isinstance(text, str) else str(text)
-    except Exception:
-        pass
-    
-    # Method 2: Output content structure (for responses API)
-    try:
-        parts = []
-        output = getattr(resp, "output", None) or []
-        for out in output:
-            content = getattr(out, "content", None) or []
-            for c in content:
-                # Try different content types
-                t = getattr(c, "text", None)
-                if isinstance(t, str):
-                    parts.append(t)
-                elif t is not None:
-                    v = getattr(t, "value", None)
-                    if isinstance(v, str):
-                        parts.append(v)
-                    else:
-                        s = str(t)
-                        if s and not s.startswith("<"):
-                            parts.append(s)
-        if parts:
-            return "\n".join(parts)
-    except Exception:
-        pass
-    
-    # Method 3: Chat completions format
-    try:
-        choices = getattr(resp, "choices", None) or []
-        if choices:
-            msg = getattr(choices[0], "message", None)
-            if msg is not None:
-                content = getattr(msg, "content", None)
-                if isinstance(content, str):
-                    return content
-    except Exception:
-        pass
-    
-    # Method 4: Direct content attribute
-    try:
-        content = getattr(resp, "content", None)
-        if isinstance(content, str):
-            return content
-    except Exception:
-        pass
-    
-    # Method 5: Try to get any string-like attribute
-    try:
-        for attr in ['text', 'message', 'content', 'output', 'response']:
-            value = getattr(resp, attr, None)
-            if isinstance(value, str) and value.strip():
-                return value.strip()
-    except Exception:
-        pass
-    
-    # Method 6: Convert to string and try to extract meaningful content
-    try:
-        resp_str = str(resp)
-        # Avoid returning object reprs or empty strings
-        if resp_str and not resp_str.startswith("<") and len(resp_str.strip()) > 10:
-            return resp_str.strip()
-    except Exception:
-        pass
-    
-    # Method 7: Debug - log the response structure
-    try:
-        logging.debug(f"Response object type: {type(resp)}")
-        logging.debug(f"Response attributes: {dir(resp)}")
-        logging.debug(f"Response repr: {repr(resp)}")
-    except Exception:
-        pass
-    
-    return ""
+# Reuse helpers from the CLI agent. `python webapp/app.py` only puts webapp/ on the
+# import path, so add the repo root or the import fails.
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from alive_agent import MemoryManager, extract_output_text, first_sentence
 
 
 app = Flask(__name__)
