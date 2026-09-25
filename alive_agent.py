@@ -181,6 +181,7 @@ class MemoryManager:
 # budget roomy and the reasoning effort low.
 MAX_OUTPUT_TOKENS = 1024
 REASONING_EFFORT = "low"
+MAX_NOTES_IN_CONTEXT = 10
 
 TICK_FORMAT = {
     "type": "json_schema",
@@ -285,6 +286,7 @@ def build_context(
         f"- [{t}] THOUGHTS: {th} | MESSAGE: {msg}" if msg else f"- [{t}] THOUGHTS: {th}"
         for t, th, msg in list(reversed(interactions))[:5]
     ] or ["- (none yet)"]
+    notes = list(mem.notes)[:MAX_NOTES_IN_CONTEXT] or ["(none)"]
     working = list(mem.working)[: mem.max_items] or ["(none)"]
     lines = [
         "Session Context",
@@ -295,6 +297,8 @@ def build_context(
         f"- first_cycle: {str(first_cycle).lower()}",
         f"- goal: {goal or '(none)'}",
         f"- memory_summary: {mem.summary or '(empty)'}",
+        "- notes:",
+        *(f"- {n}" for n in notes),
         "- working_memory:",
         *(f"- {w}" for w in working),
         "- recent_memory:",
@@ -521,7 +525,6 @@ def main() -> None:
 
     start = datetime.now()
     end = start + timedelta(minutes=args.minutes)
-    born_at_str = start.strftime('%H:%M:%S')
     prev_id: Optional[str] = None
     interactions: List[Tuple[str, str, str]] = []  # (time, thoughts, message)
 
@@ -627,12 +630,6 @@ def main() -> None:
             # Update working memory heuristically
             if message:
                 mem.add_working(message)
-            if "goal" in thoughts.lower():
-                mem.add_note(thoughts)
-
-            # Seed awakening note on first cycle for continuity
-            if cycle_no == 0:
-                mem.add_note(f"Awoke at {born_at_str}; finite until {end.strftime('%H:%M:%S')}.")
 
             cycle_header(cycle_no + 1, time_left_str)
             tlabel = f"[{timestamp}] {S.MAGENTA}🧠 THOUGHTS{S.RESET}: " if USE_COLOR else f"[{timestamp}] THOUGHTS: "

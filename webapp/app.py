@@ -182,10 +182,6 @@ class Session:
                 self.interactions.append((timestamp, thoughts, message))
                 if message:
                     self.mem.add_working(message)
-                if "goal" in thoughts.lower():
-                    self.mem.add_note(thoughts)
-                if cycle_no == 0:
-                    self.mem.add_note(f"Awoke at {self.start.strftime('%H:%M:%S')}; finite until {self.end.strftime('%H:%M:%S')}.")
                 cycle_no += 1
 
                 self.sse_q.put({
